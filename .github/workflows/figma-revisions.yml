@@ -1,0 +1,182 @@
+name: Figma revision notifications
+on:
+  workflow_dispatch:
+    inputs:
+      test_notification:
+        description: Send a connection test to Discord
+        type: boolean
+        default: true
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: figma-revision-monitor
+  cancel-in-progress: false
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check revision history
+        env:
+          FIGMA_TOKEN: ${{ secrets.FIGMA_TOKEN }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TEST_NOTIFICATION: ${{ inputs.test_notification }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, hmac, hashlib, time, sys
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode, urlsplit
+
+          TOKEN = os.environ.get("FIGMA_TOKEN", "")
+          WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")
+          FILE = "Y9ZYHbgSxMLOXQjBN4UFXM"
+          NODE = "8603:19916"
+          LINK = f"https://www.figma.com/design/{FILE}/B-Scene?node-id={NODE.replace(':', '-')}"
+          STATE = Path(".revision-state.json")
+          LABELS = ["수정일", "버전", "작성자", "대상 화면 / 링크", "변경 내용", "개발 영향 / 담당", "상태"]
+          PLACEHOLDERS = ["YYYY/MM/DD", "v0.0", "작성자", "화면명 / 링크", "변경 전 → 변경 후", "FE / BE / 없음"]
+
+          def stop(message):
+              print(message, file=sys.stderr)
+              sys.exit(1)
+
+          def digest(value):
+              return hmac.new(TOKEN.encode(), value.encode(), hashlib.sha256).hexdigest()
+
+          def save(state):
+              temp = STATE.with_suffix(".tmp")
+              temp.write_text(json.dumps(state, sort_keys=True, indent=2) + "\n")
+              temp.replace(STATE)
+
+          def post(message):
+              data = json.dumps({"content": message[:1900],
+                                 "allowed_mentions": {"parse": []}}).encode()
+              req = Request(WEBHOOK, data=data, headers={"Content-Type": "application/json",
+                            "User-Agent": "BScene-Revision-Monitor"}, method="POST")
+              try:
+                  with urlopen(req, timeout=20) as response:
+                      if not 200 <= response.status < 300:
+                          stop("Discord request failed.")
+              except HTTPError as e:
+                  stop(f"Discord request failed (HTTP {e.code}).")
+              except (URLError, TimeoutError, ValueError):
+                  stop("Discord connection failed.")
+
+          def texts(node):
+              if node.get("type") == "TEXT":
+                  return [node.get("characters", "").strip()]
+              return [t for child in node.get("children", []) for t in texts(child)]
+
+          def links(node):
+              if node.get("type") == "TEXT":
+                  styles = [node.get("style", {})] + list(node.get("styleOverrideTable", {}).values())
+                  return [s.get("hyperlink", {}) for s in styles if s.get("hyperlink")]
+              return [v for child in node.get("children", []) for v in links(child)]
+
+          def main():
+              if not TOKEN or not WEBHOOK:
+                  stop("FIGMA_TOKEN or DISCORD_WEBHOOK_URL is missing.")
+              u = urlsplit(WEBHOOK)
+              if u.scheme != "https" or u.hostname not in {"discord.com", "discordapp.com"} or not u.path.startswith("/api/webhooks/"):
+                  stop("Invalid Discord webhook URL.")
+              state = json.loads(STATE.read_text()) if STATE.exists() else {}
+              key = digest("bscene-revision-state-v1")
+              if state.get("key") != key:
+                  state = {"key": key, "rows": {}, "initialized": False}
+              if state.get("retry_at", 0) > time.time():
+                  print("Figma API cooldown active. Next checks will resume after Retry-After.")
+                  return
+              req = Request(f"https://api.figma.com/v1/files/{FILE}/nodes?" + urlencode({"ids": NODE}),
+                            headers={"X-Figma-Token": TOKEN})
+              try:
+                  with urlopen(req, timeout=30) as response:
+                      root = json.load(response)["nodes"][NODE]["document"]
+              except HTTPError as e:
+                  if e.code == 429:
+                      try:
+                          delay = max(600, int(e.headers.get("Retry-After", "3600")))
+                      except ValueError:
+                          delay = 3600
+                      state["retry_at"] = int(time.time()) + delay
+                      save(state)
+                      stop("Figma rate limit (429). Saved Retry-After cooldown. Verify plan/seat limits.")
+                  stop(f"Figma request failed (HTTP {e.code}).")
+              except (URLError, TimeoutError, KeyError, TypeError, ValueError):
+                  stop("Figma connection failed or revision history node was not found.")
+              table = next((c for c in root.get("children", []) if c.get("name") == "개정이력 표"), None)
+              if not table:
+                  stop("Revision table not found. Check its layer name and node ID.")
+              state.pop("retry_at", None)
+              old = state["rows"]
+              current = {}
+              complete_rows = []
+              skipped = 0
+              for row in table.get("children", []):
+                  if row.get("name") == "헤더":
+                      continue
+                  cells = row.get("children", [])
+                  if len(cells) != len(LABELS):
+                      skipped += 1
+                      continue
+                  row_key = digest("row:" + row["id"])
+                  values = ["\n".join(texts(c)).strip() for c in cells]
+                  if any(not values[i] or values[i] == PLACEHOLDERS[i] for i in range(5)):
+                      if row_key in old:
+                          current[row_key] = old[row_key]
+                      continue
+                  hashes = [digest(json.dumps([v, links(c)], ensure_ascii=False, sort_keys=True))
+                            for v, c in zip(values, cells)]
+                  complete_rows.append((row_key, values, hashes))
+                  current[row_key] = hashes
+              if skipped:
+                  stop("Unexpected row structure. Each revision row must contain seven cells.")
+              if not state.get("initialized"):
+                  state["rows"] = current
+                  state["initialized"] = True
+                  save(state)
+                  print("Initial baseline saved. Existing rows will not be sent.")
+              else:
+                  for row_key, values, hashes in complete_rows:
+                      previous = old.get(row_key)
+                      if previous == hashes:
+                          continue
+                      changed = [label for i, label in enumerate(LABELS)
+                                 if previous is None or previous[i] != hashes[i]]
+                      kind = "개정이력 추가" if previous is None else "개정이력 수정"
+                      details = "\n".join(f"• {label}: {value or '-'}" for label, value in zip(LABELS, values))
+                      message = f"**[B:Scene] {kind}**\n변경 항목: {', '.join(changed)}\n{details}"
+                      post(message[:1700] + f"\nFigma: {LINK}")
+                      old[row_key] = hashes
+                      save(state)
+                  state["rows"] = current
+                  save(state)
+                  print("Revision check complete.")
+              if os.environ.get("TEST_NOTIFICATION", "").lower() == "true":
+                  post("[B:Scene] Figma 개정이력 → Discord 연결 테스트 성공.")
+                  print("Test message delivered.")
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception:
+                  stop("Monitor failed. Check state or table structure.")
+          PY
+      - name: Persist private digests
+        if: always()
+        shell: bash
+        run: |
+          if [ -f .revision-state.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .revision-state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Update revision monitor state"
+              git push
+            fi
+          fi
