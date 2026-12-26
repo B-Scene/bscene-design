@@ -36,7 +36,7 @@ jobs:
           TOKEN = os.environ.get("FIGMA_TOKEN", "")
           WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")
           FILE = "Y9ZYHbgSxMLOXQjBN4UFXM"
-          NODE = "8603:19916"
+          NODE = "8646:19916"
           LINK = f"https://www.figma.com/design/{FILE}/B-Scene?node-id={NODE.replace(':', '-')}"
           STATE = Path(".revision-state.json")
           LABELS = ["수정일", "버전", "작성자", "대상 화면 / 링크", "변경 내용", "개발 영향 / 담당", "상태"]
@@ -96,7 +96,9 @@ jobs:
                             headers={"X-Figma-Token": TOKEN})
               try:
                   with urlopen(req, timeout=30) as response:
-                      root = json.load(response)["nodes"][NODE]["document"]
+                      payload = json.load(response)
+                      entry = payload.get("nodes", {}).get(NODE)
+                      root = entry.get("document") if isinstance(entry, dict) else None
               except HTTPError as e:
                   if e.code == 429:
                       try:
@@ -109,9 +111,17 @@ jobs:
                   stop(f"Figma request failed (HTTP {e.code}).")
               except (URLError, TimeoutError, KeyError, TypeError, ValueError):
                   stop("Figma connection failed or revision history node was not found.")
-              table = next((c for c in root.get("children", []) if c.get("name") == "개정이력 표"), None)
+              table = next((c for c in root.get("children", []) if c.get("name") == "개정이력 표"), None) if isinstance(root, dict) else None
               if not table:
-                  stop("Revision table not found. Check its layer name and node ID.")
+                  if not state.get("missing_node_reported"):
+                      state["missing_node_reported"] = True
+                      save(state)
+                      stop("Revision history table missing. Subsequent scheduled checks will warn without repeated failure emails.")
+                  print("::warning::Revision history table missing; notifications are paused until restored.")
+                  if os.environ.get("TEST_NOTIFICATION", "").lower() == "true":
+                      stop("Manual test failed: revision history table missing.")
+                  return
+              state.pop("missing_node_reported", None)
               state.pop("retry_at", None)
               old = state["rows"]
               current = {}
